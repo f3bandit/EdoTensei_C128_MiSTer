@@ -33,8 +33,6 @@ entity mmu8722 is
 		-- 6529 style bidir pins
 		d4080i: in std_logic := '1';
 		d4080o: out std_logic;
-		force_ultimax: in std_logic;
-		io_ultimax: out std_logic;
 		exromi: in std_logic := '1';
 		exromo: out std_logic;
 		gamei: in std_logic := '1';
@@ -84,16 +82,40 @@ architecture rtl of mmu8722 is
 	signal reg_p1l : unsigned(7 downto 0) := X"01";
 
 	signal fsdir : std_logic;
-	signal exrom : std_logic;
-	signal game : std_logic;
 	signal d4080 : std_logic;
 
 	signal page: unsigned(15 downto 8);
 	signal systemMask: unsigned(1 downto 0);
 	signal commonPageMask: unsigned(7 downto 0);
-	signal commonPage: unsigned(15 downto 8);
-	signal cpuMask: unsigned(1 downto 0);
-	signal crBank: unsigned(3 downto 0);
+	subtype pageNumber is unsigned(7 downto 0);
+	subtype bankNumber is unsigned(1 downto 0);
+	signal cpuMask: bankNumber;
+	signal swap0, swap1: boolean;
+
+	function bankMask(p, commonMask: pageNumber; low, high: std_logic; mask: bankNumber) return bankNumber is
+	begin
+		if (high = '1' and (p and commonMask) = commonMask) or
+		   (low = '1' and (p and commonMask) = X"00") then
+			return "00";
+		end if;
+		return mask;
+	end function;
+
+	function romSelect(p: pageNumber; cr: configReg) return bankNumber is
+	begin
+		case p(7 downto 6) is
+			when "11" => return cr(5 downto 4);
+			when "10" => return cr(3 downto 2);
+			when "01" => return cr(1) & cr(1);
+			when others => return "11"; -- RAM
+		end case;
+	end function;
+
+	function canSwap(p: pageNumber; bank: unsigned(3 downto 0); cr: configReg; mask: bankNumber) return boolean is
+	begin
+		return bank = ("00" & (cr(7 downto 6) and mask)) and romSelect(p, cr) = "11" and
+		       (p(7 downto 4) /= X"D" or cr(0) = '1');
+	end function;
 
 begin
 
@@ -173,13 +195,8 @@ begin
 -- -----------------------------------------------------------------------
 	d4080 <= d4080i and reg_d4080;
 	d4080o <= d4080;
-	-- Kingsoft can only force Ultimax at $E000-$FFFF. A CPU $Dxxx
-	-- access can map to page zero or one, but never into that range.
-	io_ultimax <= (exromi and reg_exrom) and not (gamei and reg_game);
-	game <= gamei and reg_game and not force_ultimax;
-	gameo <= game;
-	exrom <= (exromi or force_ultimax) and reg_exrom;
-	exromo <= exrom;
+	gameo <= reg_game;
+	exromo <= reg_exrom;
 	fsdir <= fsdiri and reg_fsdir;
 	fsdiro <= fsdir;
 
@@ -207,26 +224,23 @@ begin
 
 	tAddr(7 downto 0) <= addr(7 downto 0);
 	page <= addr(15 downto 8);
-	commonPage <= page and commonPageMask;
-	cpuMask <= "00" when (reg_commonH = '1' and commonPage = commonPageMask) or (reg_commonL = '1' and commonPage = "00000000") else systemMask;
-	crBank <= "00" & reg_cr(7 downto 6) and cpuMask;
+	cpuMask <= bankMask(page, commonPageMask, reg_commonL, reg_commonH, systemMask);
+
+	-- A reverse swap requires a page match. Check RAM and bank eligibility
+	-- on the programmed page in parallel with the CPU address comparison.
+	swap0 <= canSwap(reg_p0l, reg_p0h, reg_cr,
+	                 bankMask(reg_p0l, commonPageMask, reg_commonL, reg_commonH, systemMask));
+	swap1 <= canSwap(reg_p1l, reg_p1h, reg_cr,
+	                 bankMask(reg_p1l, commonPageMask, reg_commonL, reg_commonH, systemMask));
 
 	vicBank <= reg_vicbank and systemMask;
 	iosel <= reg_cr(0);
 
-	translate_page: process(crBank, cpuMask, reg_cr, reg_cpu_s, reg_os, reg_p0h, reg_p0l, reg_p1h, reg_p1l, page, we)
-	variable rBank: unsigned(1 downto 0);
+	translate_page: process(cpuMask, reg_cr, reg_cpu_s, reg_os, reg_p0h, reg_p0l, reg_p1h, reg_p1l, page, swap0, swap1)
 	begin
-		case page(15 downto 14) is
-		when "11" => rBank := reg_cr(5 downto 4);
-		when "10" => rBank := reg_cr(3 downto 2);
-		when "01" => rBank := reg_cr(1) & reg_cr(1);
-		when "00" => rBank := "11"; -- RAM
-		end case;
-
-		cpuBank <= crBank(1 downto 0);
+		cpuBank <= reg_cr(7 downto 6) and cpuMask;
 		tAddr(15 downto 8) <= page;
-		romBank <= rBank;
+		romBank <= romSelect(page, reg_cr);
 
 		if reg_cr(7 downto 6) = "00" and page(15 downto 12) = X"0" and reg_cpu_s = '0' then
 			-- Z80 Bios
@@ -241,11 +255,9 @@ begin
 			cpuBank <= reg_p0h(1 downto 0) and cpuMask;
 			tAddr(15 downto 8) <= reg_p0l;
 			romBank <= "11"; -- RAM
-		elsif crBank = reg_p1h and page = reg_p1l and rBank = "11" and (page(15 downto 12) /= X"D" or reg_cr(0)='1') then
-			cpuBank <= reg_p1h(1 downto 0) and cpuMask;
+		elsif swap1 and page = reg_p1l then
 			tAddr(15 downto 8) <= X"01";
-		elsif crBank = reg_p0h and page = reg_p0l and rBank = "11" and (page(15 downto 12) /= X"D" or reg_cr(0)='1') then
-			cpuBank <= reg_p0h(1 downto 0) and cpuMask;
+		elsif swap0 and page = reg_p0l then
 			tAddr(15 downto 8) <= X"00";
 		end if;
 	end process;
@@ -263,7 +275,7 @@ begin
 				when X"02" => do <= reg_pcr(1);
 				when X"03" => do <= reg_pcr(2);
 				when X"04" => do <= reg_pcr(3);
-				when X"05" => do <= d4080 & reg_os & exrom & game & fsdir & "11" & reg_cpu;
+				when X"05" => do <= d4080 & reg_os & exromi & gamei & fsdir & "11" & reg_cpu;
 				when X"06" => do <= reg_vicbank & reg_unused06 & reg_commonH & reg_commonL & reg_commonSz;
 				when X"07" => do <= reg_p0l;
 				when X"08" => do <= "1111" & reg_p0h;
